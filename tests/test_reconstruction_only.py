@@ -6,6 +6,7 @@ from unittest.mock import MagicMock, patch
 
 import torch
 from torch import nn
+from transformers import EncodecConfig, EncodecModel
 
 import train
 from dataset import MusicBenchDataset, collate_fn
@@ -13,17 +14,34 @@ from inference import MusicConRecInference
 from model.model import MusicConRec
 
 
+class FakeBranch(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.layers = nn.ModuleList([nn.Conv1d(1, 1, 1, bias=False)])
+
+    def forward(self, audio):
+        return self.layers[0](audio)
+
+
+class FakeQuantizer(nn.Module):
+    def decode(self, codes):
+        return torch.zeros_like(codes[0], dtype=torch.float).unsqueeze(1)
+
+
 class FakeEncodec(nn.Module):
     def __init__(self):
         super().__init__()
-        self.decoder = nn.Linear(1, 1, bias=False)
+        self.encoder = FakeBranch()
+        self.decoder = FakeBranch()
+        self.quantizer = FakeQuantizer()
 
     def encode(self, audio):
+        self.encoder(audio)
         codes = torch.zeros(1, audio.size(0), 1, 4, dtype=torch.long, device=audio.device)
-        return {"audio_codes": codes, "audio_scales": None}
+        return {"audio_codes": codes, "audio_scales": [None]}
 
     def decode(self, codes, scales):
-        values = self.decoder.weight.reshape(1, 1, 1).expand(codes.size(1), 1, 4)
+        values = self.decoder(self.quantizer.decode(codes[0].transpose(0, 1)))
         return {"audio_values": values}
 
 
@@ -52,7 +70,7 @@ class ReconstructionOnlyTests(unittest.TestCase):
                              for key in model.state_dict()))
         loss = output["x_recon"].sum()
         loss.backward()
-        self.assertIsNotNone(model.encodec.decoder.weight.grad)
+        self.assertIsNotNone(model.encodec.decoder.layers[0].weight.grad)
         self.assertIsNone(model.code_embedding.weight.grad)
         self.assertIsNone(next(model.audio_proj.parameters()).grad)
 
@@ -103,6 +121,101 @@ class ReconstructionOnlyTests(unittest.TestCase):
             self.assertTrue(os.path.exists(os.path.join(directory, "best_model_reconstruction_only.pth")))
             self.assertTrue(os.path.exists(os.path.join(directory, "final_model_reconstruction_only.pth")))
             self.assertFalse(os.path.exists(os.path.join(directory, "best_model_stage2.pth")))
+
+    def test_freeze_fraction_counts_parameterized_layers_from_input(self):
+        class Branch(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.layers = nn.ModuleList([
+                    nn.Linear(2, 2), nn.ReLU(), nn.Linear(2, 2),
+                    nn.Linear(2, 2), nn.Linear(2, 2),
+                ])
+
+        codec = nn.Module()
+        codec.encoder = Branch()
+        codec.decoder = Branch()
+        train.set_encodec_freeze_fractions(codec, 0.5, 0.25)
+        self.assertEqual(
+            [layer.weight.requires_grad for layer in codec.encoder.layers if isinstance(layer, nn.Linear)],
+            [False, False, True, True],
+        )
+        self.assertEqual(
+            [layer.weight.requires_grad for layer in codec.decoder.layers if isinstance(layer, nn.Linear)],
+            [False, True, True, True],
+        )
+        train.set_encodec_freeze_fractions(codec, 0, 1)
+        self.assertTrue(all(p.requires_grad for p in codec.encoder.parameters()))
+        self.assertTrue(all(not p.requires_grad for p in codec.decoder.parameters()))
+        for value in (-0.1, 1.1, float("nan"), True, "0.5"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                train.set_encodec_freeze_fractions(codec, value, 0)
+
+    def test_unfrozen_real_encodec_encoder_receives_reconstruction_gradients(self):
+        config = EncodecConfig(hidden_size=8, num_filters=2, num_lstm_layers=1)
+        codec = EncodecModel(config)
+        with patch("model.model.EncodecModel.from_pretrained", return_value=codec):
+            model = MusicConRec(feature_dim=8, use_chord_beat_encoder=False)
+        model.eval()
+        audio = torch.randn(2, 1, 1280).clamp(-1, 1)
+        with torch.no_grad():
+            expected = model(audio)["x_recon"]
+        train.set_encodec_freeze_fractions(codec, 0, 1)
+        actual = model(audio)["x_recon"]
+        torch.testing.assert_close(actual, expected)
+        ((actual - audio) ** 2).mean().backward()
+        self.assertTrue(any(p.grad is not None and p.grad.abs().sum() > 0
+                            for p in codec.encoder.parameters()))
+        self.assertTrue(all(p.grad is None for p in codec.decoder.parameters()))
+
+    @patch("model.model.EncodecModel.from_pretrained", side_effect=lambda *args: FakeEncodec())
+    def test_fully_frozen_reconstruction_only_fails_clearly(self, pretrained):
+        hp = {
+            "use_chord_beat_encoder": False, "lambda_recon": 0.2,
+            "encodec_encoder_freeze_fraction": 1, "encodec_decoder_freeze_fraction": 1,
+            "batch_size": 2, "num_workers": 0,
+            "traindata_dir": "train.json", "valdata_dir": "val.json",
+        }
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(train.json, "load", return_value=hp), \
+             patch.object(train, "get_env_paths", return_value=("", "", directory, directory)), \
+             patch.object(train, "SummaryWriter", return_value=MagicMock()), \
+             patch.object(train, "MusicBenchDataset"), \
+             patch.object(train, "DataLoader"):
+            with self.assertRaisesRegex(ValueError, "requires an unfrozen"):
+                train.train()
+
+    @patch("model.model.EncodecModel.from_pretrained", side_effect=lambda *args: FakeEncodec())
+    def test_stage_two_freezes_encodec_after_unfrozen_stage_one(self, pretrained):
+        hp = {
+            "use_chord_beat_encoder": True, "lambda_recon": 0.2, "lambda_contrastive": 1.0,
+            "encodec_encoder_freeze_fraction": 0, "encodec_decoder_freeze_fraction": 0,
+            "batch_size": 2, "num_workers": 0, "ntxent_temperature": 0.07,
+            "traindata_dir": "train.json", "valdata_dir": "val.json",
+        }
+        trainable_states = []
+
+        class TrackingModel(MusicConRec):
+            def forward(self, audio, chord=None):
+                if self.training:
+                    trainable_states.append((
+                        any(p.requires_grad for p in self.encodec.encoder.parameters()),
+                        any(p.requires_grad for p in self.encodec.decoder.parameters()),
+                    ))
+                return super().forward(audio, chord)
+
+        batch = (torch.ones(2, 1, 4), torch.zeros(2, 2, 13))
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(train.json, "load", return_value=hp), \
+             patch.object(train, "get_env_paths", return_value=("", "", directory, directory)), \
+             patch.object(train, "SummaryWriter", return_value=MagicMock()), \
+             patch.object(train, "MusicBenchDataset"), \
+             patch.object(train, "DataLoader", return_value=[batch]), \
+             patch.object(train, "MusicConRec", TrackingModel), \
+             patch.object(train, "tqdm", side_effect=lambda items, **kwargs: items), \
+             patch.object(train, "range", side_effect=lambda n: range(1), create=True), \
+             patch.object(train, "multi_scale_stft_loss", side_effect=lambda x, y: ((x - y) ** 2).mean()):
+            train.train()
+        self.assertEqual(trainable_states, [(True, True), (False, False)])
 
 
 if __name__ == "__main__":

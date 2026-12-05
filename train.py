@@ -6,6 +6,7 @@ from tqdm import tqdm
 import json
 import os
 import random
+import math
 import numpy as np
 
 from dataset import MusicBenchDataset, collate_fn
@@ -124,6 +125,25 @@ def worker_init_fn(worker_id):
     random.seed(seed + worker_id)
 
 
+def set_encodec_freeze_fractions(encodec, encoder_fraction, decoder_fraction):
+    for name, fraction in (("encoder", encoder_fraction), ("decoder", decoder_fraction)):
+        if (isinstance(fraction, bool) or not isinstance(fraction, (int, float))
+                or not math.isfinite(fraction) or not 0 <= fraction <= 1):
+            raise ValueError(f"encodec_{name}_freeze_fraction must be a number between 0 and 1")
+
+    for name, fraction in (("encoder", encoder_fraction), ("decoder", decoder_fraction)):
+        layers = getattr(encodec, name).layers
+        parameter_layers = [layer for layer in layers if any(True for _ in layer.parameters())]
+        frozen_layers = int(fraction * len(parameter_layers))
+        for index, layer in enumerate(parameter_layers):
+            for param in layer.parameters():
+                param.requires_grad = index >= frozen_layers
+        frozen_params = sum(p.numel() for p in getattr(encodec, name).parameters() if not p.requires_grad)
+        total_params = sum(p.numel() for p in getattr(encodec, name).parameters())
+        print(f"Encodec {name}: froze {frozen_layers}/{len(parameter_layers)} parameterized layers "
+              f"({frozen_params:,}/{total_params:,} parameters)")
+
+
 def train():
     device = "cuda" if torch.cuda.is_available() else "cpu"
     torch.autograd.set_detect_anomaly(True)
@@ -139,6 +159,9 @@ def train():
         raise ValueError("use_chord_beat_encoder must be a boolean")
     if not use_chord_beat_encoder and hp["lambda_recon"] <= 0:
         raise ValueError("lambda_recon must be positive for reconstruction-only training")
+
+    encoder_fraction = hp.get("encodec_encoder_freeze_fraction", 1.0)
+    decoder_fraction = hp.get("encodec_decoder_freeze_fraction", 0.0)
 
     seed = int(hp.get("seed", 42))
     set_seed(seed)
@@ -210,13 +233,13 @@ def train():
         "joint recon + contrastive" if use_chord_beat_encoder else "reconstruction-only"
     ))
 
-    # First 50 epochs: train reconstruction and contrastive together, but only unfreeze
-    # the reconstruction-relevant Encodec decoder/late layers.
-    for name, param in model.encodec.named_parameters():
-        param.requires_grad = False
-    for name, param in model.encodec.named_parameters():
-        if "decoder" in name.lower() or "final" in name.lower() or "post" in name.lower():
-            param.requires_grad = True
+    set_encodec_freeze_fractions(model.encodec, encoder_fraction, decoder_fraction)
+    encoder_trainable = any(p.requires_grad for p in model.encodec.encoder.parameters())
+    decoder_trainable = any(p.requires_grad for p in model.encodec.decoder.parameters())
+    if encoder_trainable and hp["lambda_recon"] <= 0:
+        raise ValueError("lambda_recon must be positive to train the Encodec encoder")
+    if not use_chord_beat_encoder and not (encoder_trainable or decoder_trainable):
+        raise ValueError("Reconstruction-only training requires an unfrozen Encodec encoder or decoder layer")
 
     trainable_params = [
         p for p in model.parameters()

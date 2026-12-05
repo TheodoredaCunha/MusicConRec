@@ -165,21 +165,41 @@ class MusicConRec(nn.Module):
 
     def forward(self, audio, chord=None):
 
-        z_audio, h_audio, audio_codes, scales = self._encode_audio(
-            audio,
-            self.encodec,
-            self.code_embedding,
-            self.audio_pool,
-            self.audio_proj
+        encoder_outputs = []
+        capture_encoder = torch.is_grad_enabled() and any(
+            p.requires_grad for p in self.encodec.encoder.parameters()
         )
+        if capture_encoder:
+            handle = self.encodec.encoder.register_forward_hook(
+                lambda module, inputs, output: encoder_outputs.append(output)
+            )
+        try:
+            z_audio, h_audio, audio_codes, scales = self._encode_audio(
+                audio,
+                self.encodec,
+                self.code_embedding,
+                self.audio_pool,
+                self.audio_proj
+            )
+        finally:
+            if capture_encoder:
+                handle.remove()
 
         z_audio = F.normalize(z_audio, dim=-1)
 
 
-        x_recon = self.encodec.decode(
-            audio_codes,
-            scales
-        )["audio_values"]
+        if capture_encoder:
+            if len(encoder_outputs) != 1 or len(audio_codes) != 1:
+                raise ValueError("Training the Encodec encoder requires single-frame audio")
+            quantized = self.encodec.quantizer.decode(audio_codes[0].transpose(0, 1))
+            encoded = encoder_outputs[0]
+            # Straight-through estimator: use quantized values with encoder gradients.
+            decoder_input = quantized + (encoded - encoded.detach())
+            x_recon = self.encodec.decoder(decoder_input)
+            if scales[0] is not None:
+                x_recon = x_recon * scales[0].view(-1, 1, 1)
+        else:
+            x_recon = self.encodec.decode(audio_codes, scales)["audio_values"]
 
 
         result = {

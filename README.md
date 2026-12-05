@@ -74,6 +74,22 @@ Edit `training_hyperparam.json`:
 }
 ```
 
+For stage 1, `encodec_encoder_freeze_fraction` and
+`encodec_decoder_freeze_fraction` each range from `0.0` (none frozen) to
+`1.0` (all frozen). Each fraction freezes that proportion of the branch's
+parameterized layers, rounded down, starting at its input; layer sizes differ,
+so this is not a percentage of parameters. The defaults are `1.0` for the
+encoder and `0.0` for the decoder, preserving the original behavior. Training
+prints the actual frozen layer and parameter counts. Encodec's quantizer
+codebooks are fixed buffers and are not affected by these settings.
+
+When any Encodec encoder layer is unfrozen, reconstruction uses a
+straight-through gradient estimator across the discrete quantizer, allowing
+the reconstruction loss to train it; this requires a positive `lambda_recon`.
+The 24 kHz model's single-frame audio path is supported. Stage 2 always freezes
+all Encodec parameters. Reconstruction-only training requires at least one
+unfrozen Encodec layer; both fractions cannot be `1.0` in that mode.
+
 For a reconstruction-only ablation, set `"use_chord_beat_encoder": false`
 (the default is `true`). This skips chord/beat preprocessing, the chord-beat
 and momentum encoders, contrastive loss, and the contrastive-only second stage.
