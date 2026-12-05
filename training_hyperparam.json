@@ -7,6 +7,7 @@
     "ntxent_temperature": 0.07,
     "lambda_contrastive": 1.0,
     "lambda_recon": 0.2,
+    "use_chord_beat_encoder": false,
     "max_grad_norm": 1.0,
     "moco_momentum": 0.999,
     "lr_scheduler": {

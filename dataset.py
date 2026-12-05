@@ -22,10 +22,11 @@ class MusicBenchDataset(Dataset):
 
         return os.path.normpath(os.path.join(audio_dir, cleaned))
 
-    def __init__(self, dataset_dir, audio_dir, augment=False):
+    def __init__(self, dataset_dir, audio_dir, augment=False, use_chord_beat_encoder=True):
         self.data_dir = audio_dir
         self.dataset_dir = dataset_dir
         self.augment = augment
+        self.use_chord_beat_encoder = use_chord_beat_encoder
         # self.audio_processor = AutoProcessor.from_pretrained("facebook/encodec_24khz")
 
         with open(self.dataset_dir, "r") as f:
@@ -55,19 +56,21 @@ class MusicBenchDataset(Dataset):
         # =========================
         # CHORD-BEAT
         # =========================
-        chords = item["chords"]
-        chord_times = item["chords_time"]
-        beats = item["beats"][1]
-        beat_times = item["beats"][0]
-
-        chord_beat_representation = chord_beat(chords, beats, chord_times, beat_times)
+        chord_beat_representation = None
+        if self.use_chord_beat_encoder:
+            chords = item["chords"]
+            chord_times = item["chords_time"]
+            beats = item["beats"][1]
+            beat_times = item["beats"][0]
+            chord_beat_representation = chord_beat(chords, beats, chord_times, beat_times)
 
         if self.augment:
             waveform, pitch_shift_steps = random_pitch_shift(waveform, sr)
-            chord_beat_representation = transpose_chord_representation(
-                chord_beat_representation,
-                pitch_shift_steps
-            )
+            if self.use_chord_beat_encoder:
+                chord_beat_representation = transpose_chord_representation(
+                    chord_beat_representation,
+                    pitch_shift_steps
+                )
 
         return waveform, chord_beat_representation
 
@@ -86,9 +89,12 @@ def collate_fn(batch):
 
     waveforms = torch.stack(padded_waveforms)  # (B, 1, T)
 
-    chord_beats = torch.nn.utils.rnn.pad_sequence(
-        chord_beats,
-        batch_first=True
-    )
+    if chord_beats[0] is not None:
+        chord_beats = torch.nn.utils.rnn.pad_sequence(
+            chord_beats,
+            batch_first=True
+        )
+    else:
+        chord_beats = None
 
     return waveforms, chord_beats

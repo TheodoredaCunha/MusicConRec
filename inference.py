@@ -18,10 +18,10 @@ class MusicConRecInference:
             device: "cuda" or "cpu"
         """
         self.device = device
-        self.model = MusicConRec().to(device)
-        
-        # Load checkpoint
         checkpoint = torch.load(checkpoint_path, map_location=device)
+        use_chord_beat_encoder = any(key.startswith("chord_encoder.") for key in checkpoint)
+        self.model = MusicConRec(use_chord_beat_encoder=use_chord_beat_encoder).to(device)
+
         self.model.load_state_dict(checkpoint)
         self.model.eval()
         
@@ -55,6 +55,8 @@ class MusicConRecInference:
         Returns:
             (1, 128) embedding tensor
         """
+        if not self.model.use_chord_beat_encoder:
+            raise ValueError("This checkpoint was trained without a chord-beat encoder")
         chord = chord.to(self.device)
         
         with torch.no_grad():

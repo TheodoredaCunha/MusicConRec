@@ -134,6 +134,12 @@ def train():
     with open("training_hyperparam.json", "r") as f:
         hp = json.load(f)
 
+    use_chord_beat_encoder = hp.get("use_chord_beat_encoder", True)
+    if not isinstance(use_chord_beat_encoder, bool):
+        raise ValueError("use_chord_beat_encoder must be a boolean")
+    if not use_chord_beat_encoder and hp["lambda_recon"] <= 0:
+        raise ValueError("lambda_recon must be positive for reconstruction-only training")
+
     seed = int(hp.get("seed", 42))
     set_seed(seed)
     dl_generator = torch.Generator()
@@ -147,8 +153,12 @@ def train():
     run_name = datetime.now().strftime("%Y%m%d-%H%M%S")
     writer = SummaryWriter(log_dir=os.path.join(log_dir, run_name))
 
-    print("Training using MoCo-style contrastive loss with queue size:", hp.get("queue_size", 4096))
-    print("Momentum (EMA) coefficient:", hp.get("moco_momentum", 0.99))
+    if use_chord_beat_encoder:
+        print("Training using MoCo-style contrastive loss with queue size:", hp.get("queue_size", 4096))
+        print("Momentum (EMA) coefficient:", hp.get("moco_momentum", 0.99))
+    else:
+        print("Training reconstruction-only without the chord-beat encoder")
+        print("Audio embedding, pooling, and projection weights are not trained by reconstruction")
     print("Train dir:", train_dir)
     print("Val dir:", val_dir)
     print("Model dir:", model_dir)
@@ -156,8 +166,14 @@ def train():
     # =========================
     # DATASETS
     # =========================
-    train_dataset = MusicBenchDataset(hp['traindata_dir'], train_dir, augment=True)
-    val_dataset = MusicBenchDataset(hp['valdata_dir'], val_dir, augment=False)
+    train_dataset = MusicBenchDataset(
+        hp['traindata_dir'], train_dir, augment=True,
+        use_chord_beat_encoder=use_chord_beat_encoder
+    )
+    val_dataset = MusicBenchDataset(
+        hp['valdata_dir'], val_dir, augment=False,
+        use_chord_beat_encoder=use_chord_beat_encoder
+    )
 
     train_loader = DataLoader(
         train_dataset,
@@ -186,10 +202,13 @@ def train():
     # =========================
     model = MusicConRec(
         momentum=0.999,
-        train_encodec=True
+        train_encodec=True,
+        use_chord_beat_encoder=use_chord_beat_encoder
     ).to(device)
 
-    print("Stage 1: joint recon + contrastive training for 50 epochs with partial Encodec unfreeze")
+    print("Stage 1: {} training for 50 epochs with partial Encodec unfreeze".format(
+        "joint recon + contrastive" if use_chord_beat_encoder else "reconstruction-only"
+    ))
 
     # First 50 epochs: train reconstruction and contrastive together, but only unfreeze
     # the reconstruction-relevant Encodec decoder/late layers.
@@ -226,38 +245,32 @@ def train():
 
         for audio, chord_beats in tqdm(train_loader, desc=f"Train Stage 1 Epoch {epoch}"):
             audio = audio.to(device)
-            chord_beats = chord_beats.to(device)
+            if use_chord_beat_encoder:
+                chord_beats = chord_beats.to(device)
 
             output = model(audio, chord_beats)
             x_recon = output['x_recon']
-            z_audio = output['z_audio']
-            z_chord = output['z_chord']
-
-            model.update_momentum_encoders()
-            k_audio, k_chord = model.forward_momentum(audio, chord_beats)
-
-            contrastive_loss = moco_contrastive_loss(
-                z_audio,
-                z_chord,
-                k_audio,
-                k_chord,
-                model.queue_audio,
-                model.queue_chord,
-                temperature=hp["ntxent_temperature"],
-            )
+            if use_chord_beat_encoder:
+                model.update_momentum_encoders()
+                k_audio, k_chord = model.forward_momentum(audio, chord_beats)
+                contrastive_loss = moco_contrastive_loss(
+                    output['z_audio'], output['z_chord'], k_audio, k_chord,
+                    model.queue_audio, model.queue_chord,
+                    temperature=hp["ntxent_temperature"],
+                )
 
             x = audio.squeeze(1)
             x_hat = x_recon.squeeze(1)
             recon_loss = multi_scale_stft_loss(x, x_hat)
 
-            loss = (
-                hp["lambda_contrastive"] * contrastive_loss +
-                hp["lambda_recon"] * recon_loss
-            )
+            loss = hp["lambda_recon"] * recon_loss
+            if use_chord_beat_encoder:
+                loss = loss + hp["lambda_contrastive"] * contrastive_loss
 
             if torch.isnan(loss) or torch.isinf(loss):
                 print("LOSS IS NAN or INF")
-                print("contrastive", contrastive_loss.item())
+                if use_chord_beat_encoder:
+                    print("contrastive", contrastive_loss.item())
                 print("recon", recon_loss.item())
                 exit(1)
 
@@ -265,10 +278,12 @@ def train():
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=hp.get("max_grad_norm", 1.0))
             optimizer.step()
-            model.update_moco_queue(k_audio, k_chord)
+            if use_chord_beat_encoder:
+                model.update_moco_queue(k_audio, k_chord)
 
             train_loss += loss.item()
-            train_contrastive += contrastive_loss.item()
+            if use_chord_beat_encoder:
+                train_contrastive += contrastive_loss.item()
             train_recon += recon_loss.item()
 
         train_loss /= len(train_loader)
@@ -276,7 +291,8 @@ def train():
         train_recon /= len(train_loader)
 
         writer.add_scalar("Loss/Train_Total", train_loss, epoch)
-        writer.add_scalar("Loss/Train_Contrastive", train_contrastive, epoch)
+        if use_chord_beat_encoder:
+            writer.add_scalar("Loss/Train_Contrastive", train_contrastive, epoch)
         writer.add_scalar("Loss/Train_Reconstruction", train_recon, epoch)
 
         model.eval()
@@ -287,43 +303,38 @@ def train():
         with torch.no_grad():
             for audio, chord_beats in tqdm(val_loader, desc=f"Val Stage 1 Epoch {epoch}"):
                 audio = audio.to(device)
-                chord_beats = chord_beats.to(device)
+                if use_chord_beat_encoder:
+                    chord_beats = chord_beats.to(device)
 
                 output = model(audio, chord_beats)
                 x_recon = output['x_recon']
-                z_audio = output['z_audio']
-                z_chord = output['z_chord']
-
-                k_audio, k_chord = model.forward_momentum(audio, chord_beats)
-
-                contrastive_loss = moco_contrastive_loss(
-                    z_audio,
-                    z_chord,
-                    k_audio,
-                    k_chord,
-                    model.queue_audio,
-                    model.queue_chord,
-                    temperature=hp["ntxent_temperature"],
-                )
+                if use_chord_beat_encoder:
+                    k_audio, k_chord = model.forward_momentum(audio, chord_beats)
+                    contrastive_loss = moco_contrastive_loss(
+                        output['z_audio'], output['z_chord'], k_audio, k_chord,
+                        model.queue_audio, model.queue_chord,
+                        temperature=hp["ntxent_temperature"],
+                    )
 
                 recon_loss = multi_scale_stft_loss(
                     audio.squeeze(1),
                     x_recon.squeeze(1)
                 )
 
-                loss = (
-                    hp["lambda_contrastive"] * contrastive_loss +
-                    hp["lambda_recon"] * recon_loss
-                )
+                loss = hp["lambda_recon"] * recon_loss
+                if use_chord_beat_encoder:
+                    loss = loss + hp["lambda_contrastive"] * contrastive_loss
 
                 if torch.isnan(loss) or torch.isinf(loss):
                     print("VALIDATION LOSS IS NAN or INF")
-                    print("contrastive", contrastive_loss.item())
+                    if use_chord_beat_encoder:
+                        print("contrastive", contrastive_loss.item())
                     print("recon", recon_loss.item())
                     exit(1)
 
                 val_loss += loss.item()
-                val_contrastive += contrastive_loss.item()
+                if use_chord_beat_encoder:
+                    val_contrastive += contrastive_loss.item()
                 val_recon += recon_loss.item()
 
         val_loss /= len(val_loader)
@@ -337,7 +348,8 @@ def train():
                 scheduler.step()
 
         writer.add_scalar("Loss/Val_Total", val_loss, epoch)
-        writer.add_scalar("Loss/Val_Contrastive", val_contrastive, epoch)
+        if use_chord_beat_encoder:
+            writer.add_scalar("Loss/Val_Contrastive", val_contrastive, epoch)
         writer.add_scalar("Loss/Val_Reconstruction", val_recon, epoch)
         writer.add_scalar("Training/Learning_Rate", optimizer.param_groups[0]["lr"], epoch)
 
@@ -345,17 +357,22 @@ def train():
         val_recon_weighted = hp["lambda_recon"] * val_recon
         print(
             f"Epoch {epoch} | Train Total: {train_loss:.4f} | "
-            f"Train Contrastive: {train_contrastive:.4f} | "
+            + (f"Train Contrastive: {train_contrastive:.4f} | " if use_chord_beat_encoder else "")
+            +
             f"Train λ*Recon: {train_recon_weighted:.4f} | "
             f"Val Total: {val_loss:.4f} | "
-            f"Val Contrastive: {val_contrastive:.4f} | "
+            + (f"Val Contrastive: {val_contrastive:.4f} | " if use_chord_beat_encoder else "")
+            +
             f"Val λ*Recon: {val_recon_weighted:.4f}"
         )
 
         if val_loss < best_val_loss:
             best_val_loss = val_loss
             patience_counter = 0
-            best_model_path = os.path.join(model_dir, "best_model_stage1.pth")
+            best_model_path = os.path.join(
+                model_dir, "best_model_stage1.pth" if use_chord_beat_encoder
+                else "best_model_reconstruction_only.pth"
+            )
             torch.save(model.state_dict(), best_model_path)
             print(f"✓ Best stage 1 model saved (val_loss: {val_loss:.4f})")
         else:
@@ -363,6 +380,14 @@ def train():
             if patience_counter >= patience:
                 print(f"Early stopping triggered after {epoch} epochs in stage 1")
                 break
+
+    if not use_chord_beat_encoder:
+        writer.close()
+        final_model_path = os.path.join(model_dir, "final_model_reconstruction_only.pth")
+        torch.save(model.state_dict(), final_model_path)
+        print(f"Final reconstruction-only model saved to: {final_model_path}")
+        print(f"Best reconstruction validation loss: {best_val_loss:.4f}")
+        return
 
     print("Stage 2: contrastive-only training for 50 epochs with Encodec frozen")
     for p in model.encodec.parameters():

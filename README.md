@@ -74,6 +74,21 @@ Edit `training_hyperparam.json`:
 }
 ```
 
+For a reconstruction-only ablation, set `"use_chord_beat_encoder": false`
+(the default is `true`). This skips chord/beat preprocessing, the chord-beat
+and momentum encoders, contrastive loss, and the contrastive-only second stage.
+Training still uses the same audio augmentation and stage 1 reconstruction loss.
+The best and final weights are saved separately as
+`best_model_reconstruction_only.pth` and `final_model_reconstruction_only.pth`.
+
+Load either ablation checkpoint with
+`MusicConRecInference("./outputs/best_model_reconstruction_only.pth", device="cpu")`.
+Chord embeddings are unavailable. Because reconstruction uses discrete Encodec
+codes and bypasses the audio embedding, pooling, and projection layers, those
+layers are not trained by this baseline. Compare reconstruction metrics between
+runs; their audio embeddings are not a meaningful controlled comparison of
+learned representations. Training losses also have different objectives.
+
 ### 3. Train Model
 ```bash
 # Start training

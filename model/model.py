@@ -19,10 +19,12 @@ class MusicConRec(nn.Module):
         queue_size=4096,
         momentum=0.999,
         train_encodec=True,
+        use_chord_beat_encoder=True,
     ):
         super().__init__()
 
         self.momentum = momentum
+        self.use_chord_beat_encoder = use_chord_beat_encoder
 
         # =========================
         # AUDIO ENCODER
@@ -52,6 +54,9 @@ class MusicConRec(nn.Module):
         # =========================
         # CHORD ENCODER
         # =========================
+
+        if not self.use_chord_beat_encoder:
+            return
 
         self.chord_encoder = ChordBeatEncoder(
             input_dim=13,
@@ -158,7 +163,7 @@ class MusicConRec(nn.Module):
 
 
 
-    def forward(self, audio, chord):
+    def forward(self, audio, chord=None):
 
         z_audio, h_audio, audio_codes, scales = self._encode_audio(
             audio,
@@ -177,21 +182,20 @@ class MusicConRec(nn.Module):
         )["audio_values"]
 
 
-        z_chord, h_chord = self.chord_encoder(chord)
-
-        z_chord = F.normalize(
-            z_chord,
-            dim=-1
-        )
-
-
-        return {
+        result = {
             "x_recon": x_recon,
             "z_audio": z_audio,
-            "z_chord": z_chord,
             "h_audio": h_audio,
-            "h_chord": h_chord
         }
+
+        if self.use_chord_beat_encoder:
+            if chord is None:
+                raise ValueError("Chord-beat input is required when the chord-beat encoder is enabled")
+            z_chord, h_chord = self.chord_encoder(chord)
+            result["z_chord"] = F.normalize(z_chord, dim=-1)
+            result["h_chord"] = h_chord
+
+        return result
 
 
 
