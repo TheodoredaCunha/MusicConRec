@@ -105,6 +105,37 @@ def build_scheduler(optimizer, hp):
     return None
 
 
+def build_stage1_optimizer(model, hp):
+    learning_rates = {
+        "other": hp["learning_rate"],
+        "encoder": hp.get("encoder_learning_rate", hp["learning_rate"]),
+        "decoder": hp.get("decoder_learning_rate", hp["learning_rate"]),
+    }
+    for name, rate in learning_rates.items():
+        if (isinstance(rate, bool) or not isinstance(rate, (int, float))
+                or not math.isfinite(rate) or rate < 0):
+            raise ValueError(f"{name} learning rate must be a finite non-negative number")
+
+    parameters = {name: [] for name in learning_rates}
+    for name, parameter in model.named_parameters():
+        if not parameter.requires_grad:
+            continue
+        if name.startswith("encodec.encoder."):
+            parameters["encoder"].append(parameter)
+        elif name.startswith("encodec.decoder."):
+            parameters["decoder"].append(parameter)
+        else:
+            parameters["other"].append(parameter)
+
+    return torch.optim.AdamW(
+        [
+            {"params": parameters[name], "lr": rate, "name": name}
+            for name, rate in learning_rates.items() if parameters[name]
+        ],
+        weight_decay=1e-4,
+    )
+
+
 def set_seed(seed: int):
     random.seed(seed)
     np.random.seed(seed)
@@ -249,16 +280,7 @@ def train():
     if not use_chord_beat_encoder and not (encoder_trainable or decoder_trainable):
         raise ValueError("Reconstruction-only training requires an unfrozen Encodec encoder or decoder layer")
 
-    trainable_params = [
-        p for p in model.parameters()
-        if p.requires_grad
-    ]
-
-    optimizer = torch.optim.AdamW(
-        trainable_params,
-        lr=hp["learning_rate"],
-        weight_decay=1e-4
-    )
+    optimizer = build_stage1_optimizer(model, hp)
 
     scheduler = build_scheduler(optimizer, hp)
 
@@ -383,6 +405,8 @@ def train():
             writer.add_scalar("Loss/Val_Contrastive", val_contrastive, epoch)
         writer.add_scalar("Loss/Val_Reconstruction", val_recon, epoch)
         writer.add_scalar("Training/Learning_Rate", optimizer.param_groups[0]["lr"], epoch)
+        for group in optimizer.param_groups:
+            writer.add_scalar(f"Training/Learning_Rate_{group['name']}", group["lr"], epoch)
 
         train_recon_weighted = hp["lambda_recon"] * train_recon
         val_recon_weighted = hp["lambda_recon"] * val_recon

@@ -74,10 +74,16 @@ Edit `training_hyperparam.json`:
 }
 ```
 
-`learning_rate` sets the initial AdamW rate in both training stages; the
-configured scheduler can change it afterward. `epochs` is the maximum per
-stage, subject to early stopping. `moco_momentum` sets the momentum-encoder
-coefficient when chord-beat training is enabled.
+`learning_rate` sets the initial AdamW rate for other trainable layers and
+stage 2. In stage 1, `encoder_learning_rate` and `decoder_learning_rate` set
+the respective Encodec rates; if omitted, each defaults to `learning_rate`.
+Frozen layers are excluded from the optimizer. The configured scheduler
+updates all active groups, and a shared `min_lr` applies to each group.
+TensorBoard records the stage 1 rates separately under
+`Training/Learning_Rate_other`, `_encoder`, and `_decoder` when active.
+`epochs` is the maximum per stage, subject to early stopping.
+`moco_momentum` sets the momentum-encoder coefficient when chord-beat training
+is enabled.
 
 For stage 1, `encodec_encoder_freeze_fraction` and
 `encodec_decoder_freeze_fraction` each range from `0.0` (none frozen) to

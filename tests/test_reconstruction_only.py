@@ -149,6 +149,42 @@ class ReconstructionOnlyTests(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 train.set_encodec_freeze_fractions(codec, value, 0)
 
+    @patch("model.model.EncodecModel.from_pretrained", side_effect=lambda *args: FakeEncodec())
+    def test_stage_one_optimizer_groups_and_scheduler(self, pretrained):
+        model = MusicConRec(use_chord_beat_encoder=False)
+        train.set_encodec_freeze_fractions(model.encodec, 0, 0)
+        hp = {
+            "learning_rate": 1e-4, "encoder_learning_rate": 1e-6,
+            "decoder_learning_rate": 1e-5,
+            "lr_scheduler": {"type": "StepLR", "step_size": 1, "gamma": 0.5},
+        }
+        optimizer = train.build_stage1_optimizer(model, hp)
+        groups = {group["name"]: group for group in optimizer.param_groups}
+        self.assertEqual({name: group["lr"] for name, group in groups.items()},
+                         {"other": 1e-4, "encoder": 1e-6, "decoder": 1e-5})
+        for name, parameter in model.named_parameters():
+            if parameter.requires_grad:
+                group = ("encoder" if name.startswith("encodec.encoder.") else
+                         "decoder" if name.startswith("encodec.decoder.") else "other")
+                self.assertIn(id(parameter), {id(p) for p in groups[group]["params"]})
+        all_parameters = [id(p) for group in groups.values() for p in group["params"]]
+        self.assertEqual(len(all_parameters), len(set(all_parameters)))
+
+        scheduler = train.build_scheduler(optimizer, hp)
+        optimizer.step()
+        scheduler.step()
+        for name, initial_rate in (("other", 1e-4), ("encoder", 1e-6), ("decoder", 1e-5)):
+            self.assertAlmostEqual(groups[name]["lr"], initial_rate * 0.5)
+
+        train.set_encodec_freeze_fractions(model.encodec, 1, 0)
+        optimizer = train.build_stage1_optimizer(model, {"learning_rate": 2e-5})
+        groups = {group["name"]: group for group in optimizer.param_groups}
+        self.assertEqual(set(groups), {"other", "decoder"})
+        self.assertEqual(groups["decoder"]["lr"], 2e-5)
+        for value in (-1, float("nan"), True, "1e-5"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                train.build_stage1_optimizer(model, {"learning_rate": 1e-4, "encoder_learning_rate": value})
+
     def test_unfrozen_real_encodec_encoder_receives_reconstruction_gradients(self):
         config = EncodecConfig(hidden_size=8, num_filters=2, num_lstm_layers=1)
         codec = EncodecModel(config)
@@ -190,6 +226,7 @@ class ReconstructionOnlyTests(unittest.TestCase):
             "encodec_encoder_freeze_fraction": 0, "encodec_decoder_freeze_fraction": 0,
             "batch_size": 2, "num_workers": 0, "ntxent_temperature": 0.07,
             "epochs": 1, "learning_rate": 1e-6, "moco_momentum": 0.8, "queue_size": 8,
+            "encoder_learning_rate": 2e-7, "decoder_learning_rate": 5e-7,
             "lr_scheduler": {"type": "StepLR", "step_size": 10},
             "traindata_dir": "train.json", "valdata_dir": "val.json",
         }
@@ -230,6 +267,13 @@ class ReconstructionOnlyTests(unittest.TestCase):
             [call.args[0].param_groups[0]["lr"] for call in build_scheduler.call_args_list],
             [1e-6, 1e-6],
         )
+        self.assertEqual(
+            {group["name"]: group["lr"] for group in build_scheduler.call_args_list[0].args[0].param_groups},
+            {"other": 1e-6, "encoder": 2e-7, "decoder": 5e-7},
+        )
+        for name in ("other", "encoder", "decoder"):
+            self.assertTrue(any(call.args[0] == f"Training/Learning_Rate_{name}"
+                                for call in writer.add_scalar.call_args_list))
         self.assertEqual(
             [call.args[2] for call in writer.add_scalar.call_args_list
              if call.args[0] == "Loss/Train_Total"],
