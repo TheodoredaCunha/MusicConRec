@@ -100,7 +100,7 @@ class ReconstructionOnlyTests(unittest.TestCase):
     def test_training_saves_separate_reconstruction_only_checkpoints(self, pretrained):
         hp = {
             "use_chord_beat_encoder": False, "lambda_recon": 0.2,
-            "batch_size": 2, "num_workers": 0,
+            "batch_size": 2, "num_workers": 0, "epochs": 1, "learning_rate": 1e-6,
             "traindata_dir": "train.json", "valdata_dir": "val.json",
         }
         batch = (torch.ones(2, 1, 4), None)
@@ -111,7 +111,6 @@ class ReconstructionOnlyTests(unittest.TestCase):
              patch.object(train, "MusicBenchDataset") as dataset, \
              patch.object(train, "DataLoader", return_value=[batch]), \
              patch.object(train, "tqdm", side_effect=lambda items, **kwargs: items), \
-             patch.object(train, "range", side_effect=lambda n: range(1), create=True), \
              patch.object(train, "moco_contrastive_loss", side_effect=AssertionError("unexpected contrastive loss")), \
              patch.object(train, "multi_scale_stft_loss", side_effect=lambda x, y: ((x - y) ** 2).mean()):
             train.train()
@@ -172,7 +171,7 @@ class ReconstructionOnlyTests(unittest.TestCase):
         hp = {
             "use_chord_beat_encoder": False, "lambda_recon": 0.2,
             "encodec_encoder_freeze_fraction": 1, "encodec_decoder_freeze_fraction": 1,
-            "batch_size": 2, "num_workers": 0,
+            "batch_size": 2, "num_workers": 0, "epochs": 1, "learning_rate": 1e-6,
             "traindata_dir": "train.json", "valdata_dir": "val.json",
         }
         with tempfile.TemporaryDirectory() as directory, \
@@ -190,11 +189,18 @@ class ReconstructionOnlyTests(unittest.TestCase):
             "use_chord_beat_encoder": True, "lambda_recon": 0.2, "lambda_contrastive": 1.0,
             "encodec_encoder_freeze_fraction": 0, "encodec_decoder_freeze_fraction": 0,
             "batch_size": 2, "num_workers": 0, "ntxent_temperature": 0.07,
+            "epochs": 1, "learning_rate": 1e-6, "moco_momentum": 0.8, "queue_size": 8,
+            "lr_scheduler": {"type": "StepLR", "step_size": 10},
             "traindata_dir": "train.json", "valdata_dir": "val.json",
         }
         trainable_states = []
+        models = []
 
         class TrackingModel(MusicConRec):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                models.append(self)
+
             def forward(self, audio, chord=None):
                 if self.training:
                     trainable_states.append((
@@ -204,18 +210,31 @@ class ReconstructionOnlyTests(unittest.TestCase):
                 return super().forward(audio, chord)
 
         batch = (torch.ones(2, 1, 4), torch.zeros(2, 2, 13))
+        writer = MagicMock()
         with tempfile.TemporaryDirectory() as directory, \
              patch.object(train.json, "load", return_value=hp), \
              patch.object(train, "get_env_paths", return_value=("", "", directory, directory)), \
-             patch.object(train, "SummaryWriter", return_value=MagicMock()), \
+             patch.object(train, "SummaryWriter", return_value=writer), \
              patch.object(train, "MusicBenchDataset"), \
              patch.object(train, "DataLoader", return_value=[batch]), \
              patch.object(train, "MusicConRec", TrackingModel), \
+             patch.object(train, "build_scheduler", wraps=train.build_scheduler) as build_scheduler, \
              patch.object(train, "tqdm", side_effect=lambda items, **kwargs: items), \
-             patch.object(train, "range", side_effect=lambda n: range(1), create=True), \
              patch.object(train, "multi_scale_stft_loss", side_effect=lambda x, y: ((x - y) ** 2).mean()):
             train.train()
         self.assertEqual(trainable_states, [(True, True), (False, False)])
+        self.assertEqual(models[0].momentum, 0.8)
+        self.assertEqual(models[0].queue_audio.shape[0], 8)
+        self.assertEqual(build_scheduler.call_count, 2)
+        self.assertEqual(
+            [call.args[0].param_groups[0]["lr"] for call in build_scheduler.call_args_list],
+            [1e-6, 1e-6],
+        )
+        self.assertEqual(
+            [call.args[2] for call in writer.add_scalar.call_args_list
+             if call.args[0] == "Loss/Train_Total"],
+            [0, 1],
+        )
 
 
 if __name__ == "__main__":

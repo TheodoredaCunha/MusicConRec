@@ -154,6 +154,12 @@ def train():
     with open("training_hyperparam.json", "r") as f:
         hp = json.load(f)
 
+    epochs = hp["epochs"]
+    if isinstance(epochs, bool) or not isinstance(epochs, int) or epochs <= 0:
+        raise ValueError("epochs must be a positive integer")
+    momentum = hp.get("moco_momentum", 0.999)
+    queue_size = hp.get("queue_size", 4096)
+
     use_chord_beat_encoder = hp.get("use_chord_beat_encoder", True)
     if not isinstance(use_chord_beat_encoder, bool):
         raise ValueError("use_chord_beat_encoder must be a boolean")
@@ -177,8 +183,8 @@ def train():
     writer = SummaryWriter(log_dir=os.path.join(log_dir, run_name))
 
     if use_chord_beat_encoder:
-        print("Training using MoCo-style contrastive loss with queue size:", hp.get("queue_size", 4096))
-        print("Momentum (EMA) coefficient:", hp.get("moco_momentum", 0.99))
+        print("Training using MoCo-style contrastive loss with queue size:", queue_size)
+        print("Momentum (EMA) coefficient:", momentum)
     else:
         print("Training reconstruction-only without the chord-beat encoder")
         print("Audio embedding, pooling, and projection weights are not trained by reconstruction")
@@ -224,13 +230,15 @@ def train():
     # MODEL
     # =========================
     model = MusicConRec(
-        momentum=0.999,
+        momentum=momentum,
+        queue_size=queue_size,
         train_encodec=True,
         use_chord_beat_encoder=use_chord_beat_encoder
     ).to(device)
 
-    print("Stage 1: {} training for 50 epochs with partial Encodec unfreeze".format(
-        "joint recon + contrastive" if use_chord_beat_encoder else "reconstruction-only"
+    print("Stage 1: {} training for up to {} epochs with partial Encodec unfreeze".format(
+        "joint recon + contrastive" if use_chord_beat_encoder else "reconstruction-only",
+        epochs,
     ))
 
     set_encodec_freeze_fractions(model.encodec, encoder_fraction, decoder_fraction)
@@ -248,7 +256,7 @@ def train():
 
     optimizer = torch.optim.AdamW(
         trainable_params,
-        lr=1e-4,
+        lr=hp["learning_rate"],
         weight_decay=1e-4
     )
 
@@ -258,7 +266,7 @@ def train():
     patience = 5
     patience_counter = 0
 
-    for epoch in range(50):
+    for epoch in range(epochs):
         print("epoch ", epoch)
 
         model.train()
@@ -412,7 +420,7 @@ def train():
         print(f"Best reconstruction validation loss: {best_val_loss:.4f}")
         return
 
-    print("Stage 2: contrastive-only training for 50 epochs with Encodec frozen")
+    print(f"Stage 2: contrastive-only training for up to {epochs} epochs with Encodec frozen")
     for p in model.encodec.parameters():
         p.requires_grad = False
     for p in model.code_embedding.parameters():
@@ -431,7 +439,7 @@ def train():
 
     optimizer = torch.optim.AdamW(
         trainable_params,
-        lr=1e-4,
+        lr=hp["learning_rate"],
         weight_decay=1e-4
     )
 
@@ -441,8 +449,8 @@ def train():
     best_stage2_val_loss = float('inf')
     patience_counter = 0
 
-    for epoch in range(50):
-        epoch_global = 50 + epoch
+    for epoch in range(epochs):
+        epoch_global = epochs + epoch
         print("epoch ", epoch_global)
 
         model.train()

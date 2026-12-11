@@ -74,6 +74,11 @@ Edit `training_hyperparam.json`:
 }
 ```
 
+`learning_rate` sets the initial AdamW rate in both training stages; the
+configured scheduler can change it afterward. `epochs` is the maximum per
+stage, subject to early stopping. `moco_momentum` sets the momentum-encoder
+coefficient when chord-beat training is enabled.
+
 For stage 1, `encodec_encoder_freeze_fraction` and
 `encodec_decoder_freeze_fraction` each range from `0.0` (none frozen) to
 `1.0` (all frozen). Each fraction freezes that proportion of the branch's
