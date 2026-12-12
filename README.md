@@ -85,6 +85,13 @@ TensorBoard records the stage 1 rates separately under
 `moco_momentum` sets the momentum-encoder coefficient when chord-beat training
 is enabled.
 
+Stage 1 saves the checkpoint with the lowest validation reconstruction loss
+and stops after five consecutive epochs without improvement. With chord-beat
+training enabled, stage 2 starts from that checkpoint, restoring all model
+and momentum-encoder weights and queue buffers. ReduceLROnPlateau still
+monitors the total validation loss. Reconstruction-only training skips
+stage 2 and keeps separate best and final checkpoints.
+
 For stage 1, `encodec_encoder_freeze_fraction` and
 `encodec_decoder_freeze_fraction` each range from `0.0` (none frozen) to
 `1.0` (all frozen). Each fraction freezes that proportion of the branch's

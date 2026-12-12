@@ -284,9 +284,13 @@ def train():
 
     scheduler = build_scheduler(optimizer, hp)
 
-    best_val_loss = float('inf')
+    best_val_recon = float('inf')
     patience = 5
     patience_counter = 0
+    best_stage1_path = os.path.join(
+        model_dir, "best_model_stage1.pth" if use_chord_beat_encoder
+        else "best_model_reconstruction_only.pth"
+    )
 
     for epoch in range(epochs):
         print("epoch ", epoch)
@@ -421,19 +425,15 @@ def train():
             f"Val λ*Recon: {val_recon_weighted:.4f}"
         )
 
-        if val_loss < best_val_loss:
-            best_val_loss = val_loss
+        if val_recon < best_val_recon:
+            best_val_recon = val_recon
             patience_counter = 0
-            best_model_path = os.path.join(
-                model_dir, "best_model_stage1.pth" if use_chord_beat_encoder
-                else "best_model_reconstruction_only.pth"
-            )
-            torch.save(model.state_dict(), best_model_path)
-            print(f"✓ Best stage 1 model saved (val_loss: {val_loss:.4f})")
+            torch.save(model.state_dict(), best_stage1_path)
+            print(f"✓ Best stage 1 model saved (val_recon: {val_recon:.4f})")
         else:
             patience_counter += 1
             if patience_counter >= patience:
-                print(f"Early stopping triggered after {epoch} epochs in stage 1")
+                print(f"Stage 1 early stopping: validation reconstruction loss did not improve for {patience} epochs")
                 break
 
     if not use_chord_beat_encoder:
@@ -441,9 +441,11 @@ def train():
         final_model_path = os.path.join(model_dir, "final_model_reconstruction_only.pth")
         torch.save(model.state_dict(), final_model_path)
         print(f"Final reconstruction-only model saved to: {final_model_path}")
-        print(f"Best reconstruction validation loss: {best_val_loss:.4f}")
+        print(f"Best reconstruction validation loss: {best_val_recon:.4f}")
         return
 
+    model.load_state_dict(torch.load(best_stage1_path, map_location=device, weights_only=True))
+    print(f"Restored best stage 1 reconstruction checkpoint: {best_stage1_path}")
     print(f"Stage 2: contrastive-only training for up to {epochs} epochs with Encodec frozen")
     for p in model.encodec.parameters():
         p.requires_grad = False
@@ -617,4 +619,5 @@ def train():
     print(f"Final model saved to: {final_model_path}")
     print(f"Best stage 1 model: {os.path.join(model_dir, 'best_model_stage1.pth')}")
     print(f"Best stage 2 model: {os.path.join(model_dir, 'best_model_stage2.pth')}")
-    print(f"Best validation loss: {min(best_val_loss, best_stage2_val_loss):.4f}")
+    print(f"Best stage 1 validation reconstruction loss: {best_val_recon:.4f}")
+    print(f"Best stage 2 weighted validation contrastive loss: {best_stage2_val_loss:.4f}")

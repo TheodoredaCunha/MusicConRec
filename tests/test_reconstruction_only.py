@@ -280,6 +280,68 @@ class ReconstructionOnlyTests(unittest.TestCase):
             [0, 1],
         )
 
+    @patch("model.model.EncodecModel.from_pretrained", side_effect=lambda *args: FakeEncodec())
+    def test_stage_two_restores_best_reconstruction_checkpoint(self, pretrained):
+        class StageTwoReached(Exception):
+            pass
+
+        for epochs, expected_stage1_epochs in ((10, 6), (2, 2)):
+            with self.subTest(epochs=epochs), tempfile.TemporaryDirectory() as directory:
+                hp = {
+                    "use_chord_beat_encoder": True, "lambda_recon": 1.0, "lambda_contrastive": 1.0,
+                    "encodec_encoder_freeze_fraction": 0, "encodec_decoder_freeze_fraction": 0,
+                    "batch_size": 2, "num_workers": 0, "ntxent_temperature": 0.07,
+                    "epochs": epochs, "learning_rate": 1e-6, "queue_size": 32,
+                    "traindata_dir": "train.json", "valdata_dir": "val.json",
+                }
+                stage1_steps = []
+                stage2_state = {}
+                validation_count = []
+
+                class TrackingModel(MusicConRec):
+                    def forward(self, audio, chord=None):
+                        if self.training:
+                            if not self.encodec.encoder.layers[0].weight.requires_grad:
+                                stage2_state.update({key: value.detach().clone()
+                                                     for key, value in self.state_dict().items()})
+                                raise StageTwoReached()
+                            stage1_steps.append(1)
+                            with torch.no_grad():
+                                self.encodec.encoder.layers[0].weight.fill_(len(stage1_steps))
+                        return super().forward(audio, chord)
+
+                def reconstruction_loss(x, y):
+                    if torch.is_grad_enabled():
+                        return ((x - y) ** 2).mean()
+                    validation_count.append(1)
+                    return x.new_tensor(float(len(validation_count)))
+
+                def contrastive_loss(z_audio, z_chord, *args, **kwargs):
+                    if torch.is_grad_enabled():
+                        return z_audio.sum() * 0 + z_chord.sum() * 0
+                    return z_audio.new_tensor(20.0 - 2 * len(validation_count))
+
+                batch = (torch.ones(2, 1, 4), torch.zeros(2, 2, 13))
+                with patch.object(train.json, "load", return_value=hp), \
+                     patch.object(train, "get_env_paths", return_value=("", "", directory, directory)), \
+                     patch.object(train, "SummaryWriter", return_value=MagicMock()), \
+                     patch.object(train, "MusicBenchDataset"), \
+                     patch.object(train, "DataLoader", return_value=[batch]), \
+                     patch.object(train, "MusicConRec", TrackingModel), \
+                     patch.object(train, "tqdm", side_effect=lambda items, **kwargs: items), \
+                     patch.object(train, "multi_scale_stft_loss", side_effect=reconstruction_loss), \
+                     patch.object(train, "moco_contrastive_loss", side_effect=contrastive_loss):
+                    with self.assertRaises(StageTwoReached):
+                        train.train()
+
+                self.assertEqual(len(stage1_steps), expected_stage1_epochs)
+                self.assertEqual(len(validation_count), expected_stage1_epochs)
+                best = torch.load(os.path.join(directory, "best_model_stage1.pth"), weights_only=True)
+                self.assertAlmostEqual(best["encodec.encoder.layers.0.weight"].item(), 1, places=4)
+                self.assertEqual(stage2_state.keys(), best.keys())
+                for key in best:
+                    torch.testing.assert_close(stage2_state[key], best[key])
+
 
 if __name__ == "__main__":
     unittest.main()
